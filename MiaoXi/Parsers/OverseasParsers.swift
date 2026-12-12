@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - TikTok（沿用秒取视频极简无水印思路 + 支持图集与原声）
+// MARK: - TikTok（无水印高清/标清 + 原声 MP3 + 图集）
 enum TikTokParser {
     private static let mirrors = ["https://www.tikwm.com", "https://tikwm.com"]
 
@@ -24,7 +24,6 @@ enum TikTokParser {
                 var options: [MediaOption] = []
                 let headers = ["User-Agent": HTTPClient.uaChrome]
 
-                // 若为图文滑块笔记
                 if let images = data["images"] as? [String], !images.isEmpty {
                     for (idx, imgUrl) in images.enumerated() where !imgUrl.isEmpty {
                         options.append(MediaOption(
@@ -122,9 +121,10 @@ enum TikTokParser {
     }
 }
 
-// MARK: - YouTube（沿用秒取视频 Piped 并发竞速 + iOS 原生 1080P+ 无损音视频合轨突破网页限制）
+// MARK: - YouTube v1.1（官方 InnerTube IOS 直连，零第三方服务器，直出 1440P60/1080P60 + 手机本地原生无损合轨；Piped 作备用）
 enum YouTubeParser {
-    private static let instances = [
+    private static let iosUA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    private static let pipedInstances = [
         "https://api.piped.private.coffee",
         "https://pipedapi.ducks.party",
         "https://pipedapi.kavin.rocks"
@@ -135,135 +135,197 @@ enum YouTubeParser {
             throw ParseError.parseFailed("没认出 YouTube 视频 ID，请粘贴完整链接")
         }
 
-        let payload = await fetchFirstValidInstance(videoId: link.id)
-        guard let root = payload else {
-            throw ParseError.blocked("YouTube 这条暂时未取到（平台近期在拦截匿名访问），请换一条视频或稍等一两分钟再试")
+        // 1. 主路线：YouTube 官方 InnerTube IOS 直连（无第三方中转，支持 Shorts 与常规长视频，直出 1440P/1080P！）
+        if let directResult = try? await parseViaInnerTubeIOS(videoId: link.id, sourceUrl: link.url) {
+            return directResult
         }
 
-        let videoStreams = root["videoStreams"] as? [[String: Any]] ?? []
-        let audioStreams = root["audioStreams"] as? [[String: Any]] ?? []
-        let headers = ["User-Agent": HTTPClient.uaChrome]
+        // 2. 备用路线：Piped 公开节点并发竞速
+        if let pipedResult = try? await parseViaPiped(videoId: link.id, sourceUrl: link.url) {
+            return pipedResult
+        }
 
-        // 选最佳 M4A 音频流（用于纯音频下载以及 1080P+ 原生合轨）
-        let bestM4AAudio = audioStreams
-            .filter { ($0["mimeType"] as? String ?? "").contains("audio/mp4") }
-            .max { ($0["bitrate"] as? Int ?? 0) < ($1["bitrate"] as? Int ?? 0) }
-        let bestAnyAudio = bestM4AAudio ?? audioStreams.max { ($0["bitrate"] as? Int ?? 0) < ($1["bitrate"] as? Int ?? 0) }
-        let bestAudioUrl = bestAnyAudio?["url"] as? String
+        throw ParseError.blocked("YouTube 这条暂时无法解析（请检查代理网络可直连 YouTube，或确认该视频不是会员/私密视频）")
+    }
+
+    private static func parseViaInnerTubeIOS(videoId: String, sourceUrl: String) async throws -> VideoParseResult {
+        let bodyObj: [String: Any] = [
+            "videoId": videoId,
+            "context": [
+                "client": [
+                    "clientName": "IOS",
+                    "clientVersion": "20.10.4",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
+                    "hl": "zh-CN",
+                    "gl": "US"
+                ]
+            ],
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        ]
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)
+        let resp = try await HTTPClient.request(
+            url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            method: "POST",
+            headers: [
+                "User-Agent": iosUA,
+                "Content-Type": "application/json",
+                "Accept": "application/json"
+            ],
+            body: bodyData,
+            timeout: 20
+        )
+        try HTTPClient.requireSuccess(resp, what: "YouTube 播放接口")
+
+        guard let root = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
+              let playability = root["playabilityStatus"] as? [String: Any],
+              (playability["status"] as? String) == "OK",
+              let streamingData = root["streamingData"] as? [String: Any] else {
+            throw ParseError.blocked("YouTube InnerTube 未返回可播放状态")
+        }
+
+        let videoDetails = root["videoDetails"] as? [String: Any] ?? [:]
+        let title = videoDetails["title"] as? String ?? "YouTube 视频"
+        let author = videoDetails["author"] as? String ?? ""
+        let durationSec = Int(videoDetails["lengthSeconds"] as? String ?? "")
+        let thumbs = (videoDetails["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]] ?? []
+        let cover = (thumbs.last?["url"] as? String) ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg"
+
+        let formats = streamingData["formats"] as? [[String: Any]] ?? []
+        let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
+        let dlHeaders = ["User-Agent": iosUA]
+
+        // 最佳 M4A 音频流（优先高码率 mp4a）
+        let audioMP4s = adaptive.filter {
+            let mime = ($0["mimeType"] as? String ?? "").lowercased()
+            let u = $0["url"] as? String ?? ""
+            return mime.contains("audio/mp4") && !u.isEmpty
+        }
+        let bestAudio = audioMP4s.max {
+            (($0["bitrate"] as? Int) ?? 0) < (($1["bitrate"] as? Int) ?? 0)
+        }
+        let bestAudioURL = bestAudio?["url"] as? String
 
         var options: [MediaOption] = []
 
-        // 1. 优先提供 1080P+ 高清原生自动合轨（突破网页版 720p 上限！）
-        let videoOnlyMP4 = videoStreams
-            .filter {
-                let mime = $0["mimeType"] as? String ?? ""
-                let vOnly = $0["videoOnly"] as? Bool ?? false
-                let q = $0["quality"] as? String ?? ""
-                return mime.contains("video/mp4") && vOnly && parseHeight(q) >= 720
+        // 1. 高清分轨自动合轨（同清晰度优先选 H.264 avc1 以保证 iPhone 相册 100% 兼容，兼容 2160p/1440p/1080p/720p）
+        if let audioUrl = bestAudioURL, !audioUrl.isEmpty {
+            var bestByLabel: [String: [String: Any]] = [:]
+            for item in adaptive {
+                let mime = (item["mimeType"] as? String ?? "").lowercased()
+                let u = item["url"] as? String ?? ""
+                let label = item["qualityLabel"] as? String ?? ""
+                guard mime.contains("video/mp4"), !u.isEmpty, !label.isEmpty else { continue }
+                if let existing = bestByLabel[label] {
+                    if ytCodecScore(item) > ytCodecScore(existing) {
+                        bestByLabel[label] = item
+                    }
+                } else {
+                    bestByLabel[label] = item
+                }
             }
-            .sorted { parseHeight($0["quality"] as? String ?? "") > parseHeight($1["quality"] as? String ?? "") }
 
-        if let audioUrl = bestM4AAudio?["url"] as? String, !audioUrl.isEmpty {
-            var addedHigh = Set<String>()
-            for stream in videoOnlyMP4 {
-                let q = stream["quality"] as? String ?? ""
-                guard !q.isEmpty, addedHigh.insert(q).inserted, addedHigh.count <= 2,
-                      let vUrl = stream["url"] as? String, !vUrl.isEmpty else { continue }
-                let size = parseInt64(stream["contentLength"])
+            let sortedLabels = bestByLabel.keys.sorted { parseHeight($0) > parseHeight($1) }.prefix(4)
+            for label in sortedLabels {
+                guard let v = bestByLabel[label], let vUrl = v["url"] as? String else { continue }
+                let mime = (v["mimeType"] as? String ?? "").lowercased()
+                let codecTag = mime.contains("avc1") ? "H.264" : (mime.contains("av01") ? "AV1" : "MP4")
+                let totalSize: Int64? = {
+                    let vs = parseInt64(v["contentLength"]) ?? 0
+                    let aSize = parseInt64(bestAudio?["contentLength"]) ?? 0
+                    return vs > 0 ? vs + aSize : nil
+                }()
                 options.append(MediaOption(
-                    label: "\(q) · 高清合轨 MP4",
+                    label: "\(label) · 高清原画合轨",
                     kind: .video,
                     fileExtension: "mp4",
                     url: vUrl,
                     audioUrl: audioUrl,
-                    quality: q,
-                    sizeBytes: size,
-                    note: "手机本地无损合成声音",
-                    headers: headers,
-                    audioHeaders: headers
+                    quality: label,
+                    sizeBytes: totalSize,
+                    note: "\(codecTag) · 手机本地无损合轨",
+                    headers: dlHeaders,
+                    audioHeaders: dlHeaders
                 ))
             }
         }
 
-        // 2. 带声音单文件 MP4（最高 720p）
-        let muxedMP4 = videoStreams
-            .filter {
-                let mime = $0["mimeType"] as? String ?? ""
-                let vOnly = $0["videoOnly"] as? Bool ?? false
-                let q = $0["quality"] as? String ?? ""
-                return mime.contains("video/mp4") && !vOnly && parseHeight(q) > 0
-            }
-            .sorted { parseHeight($0["quality"] as? String ?? "") > parseHeight($1["quality"] as? String ?? "") }
-
-        var addedMuxed = Set<String>()
-        for stream in muxedMP4 {
-            let q = stream["quality"] as? String ?? ""
-            guard !q.isEmpty, addedMuxed.insert(q).inserted,
-                  let vUrl = stream["url"] as? String, !vUrl.isEmpty else { continue }
+        // 2. 自带声音的单文件 MP4（如有）
+        for item in formats {
+            let mime = (item["mimeType"] as? String ?? "").lowercased()
+            let u = item["url"] as? String ?? ""
+            let label = item["qualityLabel"] as? String ?? "标清"
+            guard mime.contains("video/mp4"), !u.isEmpty else { continue }
             options.append(MediaOption(
-                label: "\(q) · 带声音直出",
+                label: "\(label) · 单文件直出",
                 kind: .video,
                 fileExtension: "mp4",
-                url: vUrl,
+                url: u,
                 audioUrl: nil,
-                quality: q,
-                sizeBytes: parseInt64(stream["contentLength"]),
-                note: "单文件快速下载",
-                headers: headers,
+                quality: label,
+                sizeBytes: parseInt64(item["contentLength"]),
+                note: "含声音快速下载",
+                headers: dlHeaders,
                 audioHeaders: [:]
             ))
         }
 
-        // 3. 纯音频
-        if let aUrl = bestAudioUrl, !aUrl.isEmpty {
-            let mime = bestAnyAudio?["mimeType"] as? String ?? ""
-            let ext = mime.contains("mp4") ? "m4a" : (mime.contains("webm") ? "webm" : "mp3")
-            let note = bestAnyAudio?["quality"] as? String ?? "只留声音"
+        // 3. 纯音频 M4A
+        if let aUrl = bestAudioURL, !aUrl.isEmpty {
+            let kbps = ((bestAudio?["bitrate"] as? Int) ?? 0) / 1000
             options.append(MediaOption(
-                label: "纯音频 \(ext.uppercased())",
+                label: "纯音频 M4A",
                 kind: .audio,
-                fileExtension: ext,
+                fileExtension: "m4a",
                 url: aUrl,
                 audioUrl: nil,
-                quality: "音频",
-                sizeBytes: parseInt64(bestAnyAudio?["contentLength"]),
-                note: note,
-                headers: headers,
+                quality: "M4A",
+                sizeBytes: parseInt64(bestAudio?["contentLength"]),
+                note: kbps > 0 ? "\(kbps) kbps · 只要声音" : "只要声音",
+                headers: dlHeaders,
                 audioHeaders: [:]
             ))
         }
 
         guard !options.isEmpty else {
-            throw ParseError.parseFailed("该 YouTube 视频未获取到可下载清晰度")
+            throw ParseError.parseFailed("YouTube 未返回可用 MP4 流")
         }
 
         return VideoParseResult(
             platform: .youtube,
-            title: root["title"] as? String ?? "YouTube 视频",
-            author: root["uploader"] as? String ?? "",
-            authorId: "",
-            coverUrl: root["thumbnailUrl"] as? String ?? "",
-            captionText: root["title"] as? String ?? "",
-            durationSeconds: root["duration"] as? Int,
-            sourceUrl: link.url,
+            title: title,
+            author: author,
+            authorId: videoDetails["channelId"] as? String ?? "",
+            coverUrl: cover,
+            captionText: title,
+            durationSeconds: durationSec,
+            sourceUrl: sourceUrl,
             options: options,
-            notice: "1080P+ 选项会自动下载画面与音轨并在 iPhone 本地无损合轨后直存相册。"
+            notice: "已直连 YouTube 官方源；选高清画质会自动下载画面与音轨并在本地无损合轨后写入系统相册。"
         )
     }
 
-    private static func fetchFirstValidInstance(videoId: String) async -> [String: Any]? {
-        await withTaskGroup(of: [String: Any]?.self) { group in
-            for host in instances {
+    private static func ytCodecScore(_ item: [String: Any]) -> Int {
+        let mime = (item["mimeType"] as? String ?? "").lowercased()
+        let bitrate = item["bitrate"] as? Int ?? 0
+        // 优先 H.264 (avc1)，其次 HEVC/MP4，再其次 AV1（iPhone 16 Pro Max 原生全支持，但 H.264 相册兼容性最佳）
+        let codecBonus = mime.contains("avc1") ? 1_000_000_000 : (mime.contains("hev") || mime.contains("hvc") ? 500_000_000 : 0)
+        return codecBonus + bitrate
+    }
+
+    private static func parseViaPiped(videoId: String, sourceUrl: String) async throws -> VideoParseResult {
+        let payload: [String: Any]? = await withTaskGroup(of: [String: Any]?.self) { group in
+            for host in pipedInstances {
                 group.addTask {
                     guard let obj = try? await HTTPClient.getJSONObject(
                         url: "\(host)/streams/\(videoId)",
                         headers: ["Accept": "application/json", "User-Agent": HTTPClient.uaChrome],
-                        timeout: 18
-                    ) else {
-                        return nil
-                    }
-                    if obj["error"] != nil { return nil }
-                    guard let streams = obj["videoStreams"] as? [[String: Any]], !streams.isEmpty else {
+                        timeout: 12
+                    ), obj["error"] == nil,
+                          let streams = obj["videoStreams"] as? [[String: Any]], !streams.isEmpty else {
                         return nil
                     }
                     return obj
@@ -277,6 +339,56 @@ enum YouTubeParser {
             }
             return nil
         }
+
+        guard let root = payload else {
+            throw ParseError.blocked("Piped 备用线路不可用")
+        }
+
+        let videoStreams = root["videoStreams"] as? [[String: Any]] ?? []
+        let audioStreams = root["audioStreams"] as? [[String: Any]] ?? []
+        let headers = ["User-Agent": HTTPClient.uaChrome]
+        let bestM4AAudio = audioStreams
+            .filter { ($0["mimeType"] as? String ?? "").contains("audio/mp4") }
+            .max { ($0["bitrate"] as? Int ?? 0) < ($1["bitrate"] as? Int ?? 0) }
+        let bestAudioUrl = bestM4AAudio?["url"] as? String
+
+        var options: [MediaOption] = []
+        let muxed = videoStreams.filter {
+            ($0["mimeType"] as? String ?? "").contains("video/mp4") && !($0["videoOnly"] as? Bool ?? false)
+        }
+        for s in muxed {
+            if let u = s["url"] as? String, !u.isEmpty {
+                let q = s["quality"] as? String ?? "720p"
+                options.append(MediaOption(
+                    label: "\(q) · 带声音直出", kind: .video, fileExtension: "mp4",
+                    url: u, audioUrl: nil, quality: q,
+                    sizeBytes: parseInt64(s["contentLength"]), note: "备用线路",
+                    headers: headers, audioHeaders: [:]
+                ))
+            }
+        }
+        if let aUrl = bestAudioUrl, !aUrl.isEmpty {
+            options.append(MediaOption(
+                label: "纯音频 M4A", kind: .audio, fileExtension: "m4a",
+                url: aUrl, audioUrl: nil, quality: "M4A",
+                sizeBytes: parseInt64(bestM4AAudio?["contentLength"]), note: "只要声音",
+                headers: headers, audioHeaders: [:]
+            ))
+        }
+        guard !options.isEmpty else { throw ParseError.parseFailed("备用线路无可用清晰度") }
+
+        return VideoParseResult(
+            platform: .youtube,
+            title: root["title"] as? String ?? "YouTube 视频",
+            author: root["uploader"] as? String ?? "",
+            authorId: "",
+            coverUrl: root["thumbnailUrl"] as? String ?? "",
+            captionText: root["title"] as? String ?? "",
+            durationSeconds: root["duration"] as? Int,
+            sourceUrl: sourceUrl,
+            options: options,
+            notice: ""
+        )
     }
 
     private static func parseHeight(_ quality: String) -> Int {
@@ -292,7 +404,7 @@ enum YouTubeParser {
     }
 }
 
-// MARK: - X / Twitter（vxtwitter + fxtwitter 双源兜底，视频 / GIF / 原图一次全出）
+// MARK: - X / Twitter v1.1（三源容灾：fxtwitter 主源 + X 官方 cdn.syndication 直连 + vxtwitter 兜底）
 enum TwitterParser {
     static func parse(link: DetectedVideoLink) async throws -> VideoParseResult {
         guard let regex = try? NSRegularExpression(
@@ -311,68 +423,113 @@ enum TwitterParser {
 
         let rawUser = String(link.url[rUser])
         let tweetId = String(link.url[rId])
-        let paths = (rawUser.lowercased() == "i" || rawUser.lowercased() == "web")
-            ? ["i/status/\(tweetId)"]
-            : ["\(rawUser)/status/\(tweetId)", "i/status/\(tweetId)"]
 
-        var data: [String: Any]?
-        for path in paths {
-            if let obj = try? await HTTPClient.getJSONObject(
-                url: "https://api.vxtwitter.com/\(path)",
-                headers: ["Accept": "application/json", "User-Agent": HTTPClient.uaChrome],
-                timeout: 18
-            ), obj["error"] == nil, (obj["media_extended"] != nil || obj["hasMedia"] as? Bool == true) {
-                data = obj
-                break
-            }
+        // 1. 主源：api.fxtwitter.com（免验证，多画质 MP4 / GIF / 原图全返回）
+        if let res = try? await parseViaFxTwitter(user: rawUser, tweetId: tweetId, sourceUrl: link.url) {
+            return res
         }
 
-        guard let obj = data else {
-            throw ParseError.notFound("这条推文取不到，可能是受保护账号、敏感限制或已删除")
+        // 2. 二线官方源：X 官方公开嵌入接口 cdn.syndication.twimg.com（零第三方依赖！）
+        if let res = try? await parseViaSyndication(tweetId: tweetId, sourceUrl: link.url) {
+            return res
         }
+
+        // 3. 三线兜底：api.vxtwitter.com
+        if let res = try? await parseViaVxTwitter(user: rawUser, tweetId: tweetId, sourceUrl: link.url) {
+            return res
+        }
+
+        throw ParseError.notFound("这条推文取不到，可能是受保护账号、年龄/敏感限制或已删除")
+    }
+
+    private static func parseViaFxTwitter(user: String, tweetId: String, sourceUrl: String) async throws -> VideoParseResult {
+        let pathUser = (user.lowercased() == "i" || user.lowercased() == "web") ? "i" : user
+        let json = try await HTTPClient.getJSONObject(
+            url: "https://api.fxtwitter.com/\(pathUser)/status/\(tweetId)",
+            headers: ["Accept": "application/json", "User-Agent": HTTPClient.uaChrome],
+            timeout: 16
+        )
+        guard let tweet = json["tweet"] as? [String: Any] else {
+            throw ParseError.notFound("fxtwitter 未返回推文数据")
+        }
+
+        let media = tweet["media"] as? [String: Any]
+        let allItems = (media?["all"] as? [[String: Any]])
+            ?? ((media?["videos"] as? [[String: Any]] ?? []) + (media?["photos"] as? [[String: Any]] ?? []))
 
         let headers = ["User-Agent": HTTPClient.uaChrome]
         var options: [MediaOption] = []
-        let extended = obj["media_extended"] as? [[String: Any]] ?? []
-        let videoCount = extended.filter {
-            let t = $0["type"] as? String ?? ""
-            return t == "video" || t == "gif"
-        }.count
-
         var cover = ""
         var durationSec: Int?
 
-        for (idx, item) in extended.enumerated() {
-            let type = item["type"] as? String ?? ""
-            let url = item["url"] as? String ?? ""
-            guard !url.isEmpty else { continue }
-            if cover.isEmpty {
-                cover = (item["thumbnail_url"] as? String) ?? url
-            }
-            if durationSec == nil, let ms = item["duration_millis"] as? Int, ms > 0 {
-                durationSec = Int(round(Double(ms) / 1000.0))
-            }
+        let videoItems = allItems.filter {
+            let t = ($0["type"] as? String ?? "").lowercased()
+            return t == "video" || t == "gif"
+        }
 
+        var vIdx = 0
+        var pIdx = 0
+        for item in allItems {
+            let type = (item["type"] as? String ?? "").lowercased()
             if type == "video" || type == "gif" {
-                let label = videoCount > 1 ? "视频 \(idx + 1) · 原画" : (type == "gif" ? "动图 GIF · MP4" : "视频 · 原画")
+                vIdx += 1
+                if cover.isEmpty { cover = item["thumbnail_url"] as? String ?? "" }
+                if durationSec == nil, let d = item["duration"] as? Double, d > 0 {
+                    durationSec = Int(round(d))
+                }
+
+                // 优先列举 fxtwitter 返回的高低码率 MP4（去重并按码率降序）
+                let formats = (item["formats"] as? [[String: Any]] ?? []).filter {
+                    ($0["container"] as? String ?? "").lowercased() == "mp4" && !($0["url"] as? String ?? "").isEmpty
+                }.sorted {
+                    ($0["bitrate"] as? Int ?? 0) > ($1["bitrate"] as? Int ?? 0)
+                }
+
+                if !formats.isEmpty {
+                    let topFormats = formats.prefix(videoItems.count > 1 ? 1 : 2)
+                    for (fIdx, fmt) in topFormats.enumerated() {
+                        guard let u = fmt["url"] as? String else { continue }
+                        let prefix = videoItems.count > 1 ? "视频 \(vIdx) · " : (type == "gif" ? "动图 GIF · " : "视频 · ")
+                        let tier = fIdx == 0 ? "最高原画" : "标准画质"
+                        let kbps = (fmt["bitrate"] as? Int ?? 0) / 1000
+                        let res = (item["width"] as? Int).flatMap { w in (item["height"] as? Int).map { "\(w)×\($0)" } } ?? ""
+                        let note = fIdx == 0 && !res.isEmpty ? res : (kbps > 0 ? "\(kbps) kbps" : "MP4")
+                        options.append(MediaOption(
+                            label: "\(prefix)\(tier)",
+                            kind: .video,
+                            fileExtension: "mp4",
+                            url: u,
+                            audioUrl: nil,
+                            quality: fIdx == 0 ? "原画" : "标清",
+                            sizeBytes: nil,
+                            note: note,
+                            headers: headers,
+                            audioHeaders: [:]
+                        ))
+                    }
+                } else if let directUrl = item["url"] as? String, !directUrl.isEmpty {
+                    options.append(MediaOption(
+                        label: videoItems.count > 1 ? "视频 \(vIdx) · 原画" : "视频 · 原画",
+                        kind: .video,
+                        fileExtension: "mp4",
+                        url: directUrl,
+                        audioUrl: nil,
+                        quality: "原画",
+                        sizeBytes: nil,
+                        note: "MP4",
+                        headers: headers,
+                        audioHeaders: [:]
+                    ))
+                }
+            } else if type == "photo" || type == "image" {
+                pIdx += 1
+                guard let imgUrl = item["url"] as? String, !imgUrl.isEmpty else { continue }
+                if cover.isEmpty { cover = imgUrl }
                 options.append(MediaOption(
-                    label: label,
-                    kind: .video,
-                    fileExtension: "mp4",
-                    url: url,
-                    audioUrl: nil,
-                    quality: type == "gif" ? "GIF" : "原画",
-                    sizeBytes: (item["size"] as? Int64) ?? (item["size"] as? Int).map { Int64($0) },
-                    note: "免登录直出",
-                    headers: headers,
-                    audioHeaders: [:]
-                ))
-            } else if type == "image" {
-                options.append(MediaOption(
-                    label: "原图 \(idx + 1)",
+                    label: "原图 \(pIdx)",
                     kind: .image,
                     fileExtension: "jpg",
-                    url: url,
+                    url: imgUrl,
                     audioUrl: nil,
                     quality: "原图",
                     sizeBytes: nil,
@@ -383,26 +540,162 @@ enum TwitterParser {
             }
         }
 
-        guard !options.isEmpty else {
-            throw ParseError.parseFailed("这条推文里没有包含视频或图片")
+        // 若外层推文无媒体但引用了带媒体的推文（quote），自动解析引用推文
+        if options.isEmpty, let quote = tweet["quote"] as? [String: Any],
+           let qId = quote["id"] as? String, !qId.isEmpty, qId != tweetId {
+            let qUser = (quote["author"] as? [String: Any])?["screen_name"] as? String ?? "i"
+            return try await parseViaFxTwitter(user: qUser, tweetId: qId, sourceUrl: sourceUrl)
         }
 
-        let text = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let userName = obj["user_name"] as? String ?? ""
-        let screenName = obj["user_screen_name"] as? String ?? ""
-        let author = screenName.isEmpty ? userName : "\(userName) @\(screenName)"
+        guard !options.isEmpty else {
+            throw ParseError.parseFailed("这条推文里没有视频或图片")
+        }
+
+        let text = (tweet["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let authorObj = tweet["author"] as? [String: Any]
+        let name = authorObj?["name"] as? String ?? ""
+        let screen = authorObj?["screen_name"] as? String ?? ""
+        let author = screen.isEmpty ? name : "\(name) @\(screen)"
 
         return VideoParseResult(
             platform: .twitter,
             title: text.isEmpty ? "X 推文内容" : String(text.prefix(120)),
             author: author,
-            authorId: screenName,
+            authorId: screen,
             coverUrl: cover,
             captionText: text,
             durationSeconds: durationSec,
-            sourceUrl: link.url,
+            sourceUrl: sourceUrl,
             options: options,
-            notice: "转推引文内的视频不包含在内，如需下载请直接粘贴原推链接。"
+            notice: ""
+        )
+    }
+
+    private static func parseViaSyndication(tweetId: String, sourceUrl: String) async throws -> VideoParseResult {
+        // X 官方 embed token 简单计算公式（公开匿名嵌入接口）
+        let idDouble = Double(tweetId) ?? 1.0
+        let tokenVal = Int64((idDouble / 1e15) * Double.pi * 1e6)
+        let token = String(abs(tokenVal), radix: 36)
+        let url = "https://cdn.syndication.twimg.com/tweet-result?id=\(tweetId)&lang=zh-cn&token=\(token)"
+
+        let json = try await HTTPClient.getJSONObject(
+            url: url,
+            headers: ["Accept": "application/json", "User-Agent": HTTPClient.uaChrome],
+            timeout: 15
+        )
+        let details = json["mediaDetails"] as? [[String: Any]] ?? []
+        let headers = ["User-Agent": HTTPClient.uaChrome]
+        var options: [MediaOption] = []
+        var cover = ""
+        var durationSec: Int?
+
+        for (idx, item) in details.enumerated() {
+            let type = (item["type"] as? String ?? "").lowercased()
+            if cover.isEmpty { cover = item["media_url_https"] as? String ?? "" }
+
+            if type == "video" || type == "animated_gif" {
+                let videoInfo = item["video_info"] as? [String: Any]
+                if durationSec == nil, let ms = videoInfo?["duration_millis"] as? Int, ms > 0 {
+                    durationSec = Int(round(Double(ms) / 1000.0))
+                }
+                let variants = (videoInfo?["variants"] as? [[String: Any]] ?? [])
+                    .filter { ($0["content_type"] as? String ?? "").contains("video/mp4") && !($0["url"] as? String ?? "").isEmpty }
+                    .sorted { ($0["bitrate"] as? Int ?? 0) > ($1["bitrate"] as? Int ?? 0) }
+                if let best = variants.first, let bestUrl = best["url"] as? String {
+                    options.append(MediaOption(
+                        label: details.count > 1 ? "视频 \(idx + 1) · 原画" : "视频 · 原画",
+                        kind: .video,
+                        fileExtension: "mp4",
+                        url: bestUrl,
+                        audioUrl: nil,
+                        quality: "原画",
+                        sizeBytes: nil,
+                        note: "X 官方直链",
+                        headers: headers,
+                        audioHeaders: [:]
+                    ))
+                }
+            } else if type == "photo", let imgUrl = item["media_url_https"] as? String, !imgUrl.isEmpty {
+                options.append(MediaOption(
+                    label: "原图 \(idx + 1)",
+                    kind: .image,
+                    fileExtension: "jpg",
+                    url: "\(imgUrl)?format=jpg&name=orig",
+                    audioUrl: nil,
+                    quality: "原图",
+                    sizeBytes: nil,
+                    note: "X 官方原图",
+                    headers: headers,
+                    audioHeaders: [:]
+                ))
+            }
+        }
+
+        guard !options.isEmpty else {
+            throw ParseError.parseFailed("官方嵌入接口未返回媒体")
+        }
+
+        let text = (json["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let userObj = json["user"] as? [String: Any]
+        let name = userObj?["name"] as? String ?? ""
+        let screen = userObj?["screen_name"] as? String ?? ""
+        return VideoParseResult(
+            platform: .twitter,
+            title: text.isEmpty ? "X 推文内容" : String(text.prefix(120)),
+            author: screen.isEmpty ? name : "\(name) @\(screen)",
+            authorId: screen,
+            coverUrl: cover,
+            captionText: text,
+            durationSeconds: durationSec,
+            sourceUrl: sourceUrl,
+            options: options,
+            notice: ""
+        )
+    }
+
+    private static func parseViaVxTwitter(user: String, tweetId: String, sourceUrl: String) async throws -> VideoParseResult {
+        let pathUser = (user.lowercased() == "i" || user.lowercased() == "web") ? "i" : user
+        let obj = try await HTTPClient.getJSONObject(
+            url: "https://api.vxtwitter.com/\(pathUser)/status/\(tweetId)",
+            headers: ["Accept": "application/json", "User-Agent": HTTPClient.uaChrome],
+            timeout: 14
+        )
+        let extended = obj["media_extended"] as? [[String: Any]] ?? []
+        let headers = ["User-Agent": HTTPClient.uaChrome]
+        var options: [MediaOption] = []
+        var cover = ""
+        for (idx, item) in extended.enumerated() {
+            let type = item["type"] as? String ?? ""
+            let url = item["url"] as? String ?? ""
+            guard !url.isEmpty else { continue }
+            if cover.isEmpty { cover = (item["thumbnail_url"] as? String) ?? url }
+            if type == "video" || type == "gif" {
+                options.append(MediaOption(
+                    label: "视频 \(idx + 1) · 原画", kind: .video, fileExtension: "mp4",
+                    url: url, audioUrl: nil, quality: "原画", sizeBytes: nil,
+                    note: "备用线路", headers: headers, audioHeaders: [:]
+                ))
+            } else if type == "image" {
+                options.append(MediaOption(
+                    label: "原图 \(idx + 1)", kind: .image, fileExtension: "jpg",
+                    url: url, audioUrl: nil, quality: "原图", sizeBytes: nil,
+                    note: "原图", headers: headers, audioHeaders: [:]
+                ))
+            }
+        }
+        guard !options.isEmpty else { throw ParseError.parseFailed("vxtwitter 无媒体") }
+        let text = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return VideoParseResult(
+            platform: .twitter,
+            title: text.isEmpty ? "X 推文内容" : String(text.prefix(120)),
+            author: obj["user_name"] as? String ?? "",
+            authorId: obj["user_screen_name"] as? String ?? "",
+            coverUrl: cover,
+            captionText: text,
+            durationSeconds: nil,
+            sourceUrl: sourceUrl,
+            options: options,
+            notice: ""
         )
     }
 }

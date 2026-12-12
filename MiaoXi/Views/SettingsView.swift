@@ -49,7 +49,7 @@ struct SettingsView: View {
 
                 // 纯净与开源说明
                 Section("关于 秒析 · MiaoXi") {
-                    LabeledContent("版本", value: "v1.0.0（原生 SwiftUI）")
+                    LabeledContent("版本", value: "v1.1.0（原生 SwiftUI）")
                     LabeledContent("开源协议", value: "GNU AGPL-3.0")
                     LabeledContent("安全承诺", value: "零广告 · 零统计 · 零第三方 SDK")
                     VStack(alignment: .leading, spacing: 6) {

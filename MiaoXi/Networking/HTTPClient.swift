@@ -5,6 +5,7 @@ struct HTTPRawResponse {
     let data: Data
     let headers: [String: String]
     let finalURL: String
+    let cookies: [HTTPCookie]
 
     var text: String {
         String(data: data, encoding: .utf8)
@@ -14,6 +15,10 @@ struct HTTPRawResponse {
 
     func header(_ name: String) -> String? {
         headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+    }
+
+    func cookieValue(named name: String) -> String? {
+        cookies.first { $0.name == name }?.value
     }
 }
 
@@ -86,11 +91,18 @@ enum HTTPClient {
             for (k, v) in http.allHeaderFields {
                 flatHeaders[String(describing: k)] = String(describing: v)
             }
+            let parsedCookies: [HTTPCookie]
+            if let respURL = http.url {
+                parsedCookies = HTTPCookie.cookies(withResponseHeaderFields: flatHeaders, for: respURL)
+            } else {
+                parsedCookies = []
+            }
             return HTTPRawResponse(
                 statusCode: http.statusCode,
                 data: data,
                 headers: flatHeaders,
-                finalURL: http.url?.absoluteString ?? urlString
+                finalURL: http.url?.absoluteString ?? urlString,
+                cookies: parsedCookies
             )
         } catch let err as ParseError {
             throw err
