@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var accountStore: AccountStore
     @EnvironmentObject private var libraryStore: LibraryStore
+    @EnvironmentObject private var downloadManager: DownloadManager
 
     @State private var loginPlatform: VideoPlatform?
     @State private var manualCookiePlatform: VideoPlatform?
@@ -25,7 +26,12 @@ struct SettingsView: View {
                 }
 
                 // 行为设置
-                Section("偏好设置") {
+                Section("下载与偏好设置") {
+                    Picker("多线程分片并发数", selection: $downloadManager.concurrencyLevel) {
+                        Text("4 线程（省流）").tag(4)
+                        Text("8 线程（推荐）").tag(8)
+                        Text("12 线程（极速）").tag(12)
+                    }
                     Toggle("下载完成后自动存入系统相册", isOn: $libraryStore.autoSaveToPhotos)
                         .tint(Theme.accent)
                     Toggle("回到 App 时自动检测剪贴板链接", isOn: $libraryStore.autoReadClipboard)
@@ -49,7 +55,7 @@ struct SettingsView: View {
 
                 // 纯净与开源说明
                 Section("关于 秒析 · MiaoXi") {
-                    LabeledContent("版本", value: "v1.1.0（原生 SwiftUI）")
+                    LabeledContent("版本", value: "v1.2.0（多线程极速版）")
                     LabeledContent("开源协议", value: "GNU AGPL-3.0")
                     LabeledContent("安全承诺", value: "零广告 · 零统计 · 零第三方 SDK")
                     VStack(alignment: .leading, spacing: 6) {

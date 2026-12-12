@@ -40,31 +40,31 @@ jobs:
             ONLY_ACTIVE_ARCH=NO \
             build
 
-      - name: Package MiaoXi-v1.1.0-unsigned.ipa
+      - name: Package MiaoXi-v1.2.0-unsigned.ipa
         run: |
           APP_PATH="build/Build/Products/Release-iphoneos/MiaoXi.app"
           test -d "$APP_PATH"
           rm -rf ipa_stage && mkdir -p ipa_stage/Payload
           cp -R "$APP_PATH" ipa_stage/Payload/
-          (cd ipa_stage && zip -r -9 ../MiaoXi-v1.1.0-unsigned.ipa Payload)
-          ls -lh MiaoXi-v1.1.0-unsigned.ipa
-          shasum -a 256 MiaoXi-v1.1.0-unsigned.ipa | tee MiaoXi-v1.1.0-unsigned.ipa.sha256
+          (cd ipa_stage && zip -r -9 ../MiaoXi-v1.2.0-unsigned.ipa Payload)
+          ls -lh MiaoXi-v1.2.0-unsigned.ipa
+          shasum -a 256 MiaoXi-v1.2.0-unsigned.ipa | tee MiaoXi-v1.2.0-unsigned.ipa.sha256
 
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MiaoXi-iOS-IPA
           path: |
-            MiaoXi-v1.1.0-unsigned.ipa
-            MiaoXi-v1.1.0-unsigned.ipa.sha256
+            MiaoXi-v1.2.0-unsigned.ipa
+            MiaoXi-v1.2.0-unsigned.ipa.sha256
 
       - name: Publish Release Asset
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0-build-${{ github.run_number }}
-          name: 秒析 MiaoXi v1.1.0 (Build ${{ github.run_number }})
+          tag_name: v1.2.0-build-${{ github.run_number }}
+          name: 秒析 MiaoXi v1.2.0 (Build ${{ github.run_number }})
           draft: false
           prerelease: false
           files: |
-            MiaoXi-v1.1.0-unsigned.ipa
-            MiaoXi-v1.1.0-unsigned.ipa.sha256
+            MiaoXi-v1.2.0-unsigned.ipa
+            MiaoXi-v1.2.0-unsigned.ipa.sha256
