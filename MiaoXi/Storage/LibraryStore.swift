@@ -7,8 +7,14 @@ final class LibraryStore: ObservableObject {
     static let shared = LibraryStore()
 
     @Published private(set) var records: [SavedMediaRecord] = []
+    @Published private(set) var diskUsageBytes: Int64 = 0
+
     @Published var autoSaveToPhotos: Bool {
         didSet { UserDefaults.standard.set(autoSaveToPhotos, forKey: "miaoxi_auto_save_photos") }
+    }
+    /// 写入系统相册后自动彻底清理 App 沙盒原文件（默认开启：绝不双份占存储，相册删了就彻底没了）
+    @Published var autoCleanAfterPhotosSave: Bool {
+        didSet { UserDefaults.standard.set(autoCleanAfterPhotosSave, forKey: "miaoxi_auto_clean_after_photos") }
     }
     @Published var autoReadClipboard: Bool {
         didSet { UserDefaults.standard.set(autoReadClipboard, forKey: "miaoxi_auto_clipboard") }
@@ -28,13 +34,21 @@ final class LibraryStore: ObservableObject {
         } else {
             self.autoSaveToPhotos = UserDefaults.standard.bool(forKey: "miaoxi_auto_save_photos")
         }
+        if UserDefaults.standard.object(forKey: "miaoxi_auto_clean_after_photos") == nil {
+            self.autoCleanAfterPhotosSave = true
+        } else {
+            self.autoCleanAfterPhotosSave = UserDefaults.standard.bool(forKey: "miaoxi_auto_clean_after_photos")
+        }
         if UserDefaults.standard.object(forKey: "miaoxi_auto_clipboard") == nil {
             self.autoReadClipboard = true
         } else {
             self.autoReadClipboard = UserDefaults.standard.bool(forKey: "miaoxi_auto_clipboard")
         }
 
+        // 启动时自动清理临时目录残留文件，防止中断任务偷偷占空间
+        purgeTemporaryFiles()
         load()
+        recalculateDiskUsage()
     }
 
     func fileURL(for record: SavedMediaRecord) -> URL {
@@ -78,42 +92,91 @@ final class LibraryStore: ObservableObject {
         )
         records.insert(record, at: 0)
         persist()
+        recalculateDiskUsage()
         return record
     }
 
+    /// 彻底删除单条记录及其底层物理文件，并顺带清理孤儿临时文件
     func deleteRecord(_ record: SavedMediaRecord) {
         let url = fileURL(for: record)
         try? FileManager.default.removeItem(at: url)
         records.removeAll { $0.id == record.id }
         persist()
+        purgeTemporaryFiles()
+        recalculateDiskUsage()
     }
 
+    /// 彻底清空 App 内部所有缓存、媒体文件、历史索引与临时文件（绝不影响系统相册）
     func clearAllFiles() {
         for record in records {
             try? FileManager.default.removeItem(at: fileURL(for: record))
         }
         records.removeAll()
-        persist()
+        try? FileManager.default.removeItem(at: indexURL)
         if let files = try? FileManager.default.contentsOfDirectory(at: mediaDirectory, includingPropertiesForKeys: nil) {
             for f in files {
                 try? FileManager.default.removeItem(at: f)
             }
         }
+        purgeTemporaryFiles()
+        recalculateDiskUsage()
     }
 
-    var totalStorageBytes: Int64 {
-        records.reduce(0) { $0 + $1.fileSize }
+    /// 清理 tmp 目录下所有下载/导入/合轨产生的临时文件
+    func purgeTemporaryFiles() {
+        let tmp = FileManager.default.temporaryDirectory
+        if let files = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
+            for f in files {
+                let name = f.lastPathComponent
+                if name.hasPrefix("mx_") || name.hasPrefix("picked_") || name.hasSuffix(".tmp") || name.hasSuffix(".mp4") || name.hasSuffix(".m4a") {
+                    try? FileManager.default.removeItem(at: f)
+                }
+            }
+        }
+    }
+
+    func recalculateDiskUsage() {
+        var total: Int64 = 0
+        let dirs = [mediaDirectory, FileManager.default.temporaryDirectory]
+        for dir in dirs {
+            if let files = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for f in files {
+                    if let sz = try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                        total += Int64(sz)
+                    }
+                }
+            }
+        }
+        diskUsageBytes = total
+    }
+
+    var formattedDiskUsage: String {
+        if diskUsageBytes == 0 { return "0 KB" }
+        return ByteCountFormatter.string(fromByteCount: diskUsageBytes, countStyle: .file)
     }
 
     private func load() {
         guard let data = try? Data(contentsOf: indexURL),
               let decoded = try? JSONDecoder().decode([SavedMediaRecord].self, from: data) else {
+            records = []
             return
         }
-        records = decoded.filter { FileManager.default.fileExists(atPath: fileURL(for: $0).path) }
+        let valid = decoded.filter { FileManager.default.fileExists(atPath: fileURL(for: $0).path) }
+        records = valid
+        if valid.count != decoded.count {
+            persist()
+        }
     }
 
     private func persist() {
+        if records.isEmpty {
+            try? FileManager.default.removeItem(at: indexURL)
+            return
+        }
         if let data = try? JSONEncoder().encode(records) {
             try? data.write(to: indexURL, options: .atomic)
         }

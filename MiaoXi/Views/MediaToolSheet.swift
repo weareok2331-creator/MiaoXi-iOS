@@ -193,6 +193,12 @@ struct MediaToolSheet: View {
                     endSec = info.durationSeconds
                 }
             }
+            .onDisappear {
+                if sourceURL.path.hasPrefix(FileManager.default.temporaryDirectory.path) {
+                    try? FileManager.default.removeItem(at: sourceURL)
+                    libraryStore.recalculateDiskUsage()
+                }
+            }
         }
     }
 
@@ -245,7 +251,13 @@ struct MediaToolSheet: View {
                 if abs(speed - 1.0) >= 0.01 { tags.append("\(String(format: "%g", speed))x") }
                 if mirrorHorizontal { tags.append("镜像") }
                 let suffix = tags.isEmpty ? "截取" : tags.joined(separator: "_")
-                let outURL = libraryStore.uniqueDestinationURL(baseName: "\(title)_\(suffix)", ext: "mp4")
+                let outURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("mx_export_\(UUID().uuidString).mp4")
+                defer {
+                    try? FileManager.default.removeItem(at: outURL)
+                    libraryStore.purgeTemporaryFiles()
+                    libraryStore.recalculateDiskUsage()
+                }
 
                 try await LocalMediaTools.exportEditedVideo(
                     sourceURL: sourceURL,
@@ -255,17 +267,8 @@ struct MediaToolSheet: View {
                     mirrorHorizontal: mirrorHorizontal,
                     outputURL: outURL
                 )
-                _ = libraryStore.addRecord(
-                    platform: .douyin,
-                    title: "\(title)（\(suffix)）",
-                    author: "本地处理",
-                    kind: .video,
-                    fileURL: outURL,
-                    quality: suffix,
-                    sourceUrl: ""
-                )
                 try await libraryStore.saveToPhotos(fileURL: outURL, kind: .video)
-                statusMessage = "导出完成！已自动保存到 iPhone 系统相册和媒体库。"
+                statusMessage = "导出完成！已写入 iPhone 系统相册并自动清掉临时副本（0 冗余占用）。"
             } catch {
                 errorMessage = error.localizedDescription
             }

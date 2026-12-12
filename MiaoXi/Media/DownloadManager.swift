@@ -251,21 +251,28 @@ final class DownloadManager: ObservableObject {
                 finalURL = destURL
             }
 
-            _ = LibraryStore.shared.addRecord(
-                platform: result.platform,
-                title: result.title,
-                author: result.author,
-                kind: option.kind,
-                fileURL: finalURL,
-                quality: option.quality,
-                sourceUrl: result.sourceUrl
-            )
-
             var savedToPhotos = false
             if LibraryStore.shared.autoSaveToPhotos, option.kind == .video || option.kind == .image {
                 statuses[option.id] = .downloading(progress: 0.98, stage: "写入系统相册…")
                 try await LibraryStore.shared.saveToPhotos(fileURL: finalURL, kind: option.kind)
                 savedToPhotos = true
+            }
+
+            // 关键优化：已存入系统相册且开启了「自动释放 App 副本」时，立刻彻底删掉沙盒副本、绝不留幽灵历史占空间！
+            if savedToPhotos && LibraryStore.shared.autoCleanAfterPhotosSave {
+                try? FileManager.default.removeItem(at: finalURL)
+                LibraryStore.shared.purgeTemporaryFiles()
+                LibraryStore.shared.recalculateDiskUsage()
+            } else {
+                _ = LibraryStore.shared.addRecord(
+                    platform: result.platform,
+                    title: result.title,
+                    author: result.author,
+                    kind: option.kind,
+                    fileURL: finalURL,
+                    quality: option.quality,
+                    sourceUrl: result.sourceUrl
+                )
             }
 
             statuses[option.id] = .completed(savedToPhotos: savedToPhotos)

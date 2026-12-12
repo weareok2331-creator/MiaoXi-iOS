@@ -34,6 +34,8 @@ struct SettingsView: View {
                     }
                     Toggle("下载完成后自动存入系统相册", isOn: $libraryStore.autoSaveToPhotos)
                         .tint(Theme.accent)
+                    Toggle("存入相册后自动清理 App 副本（防双倍占空间）", isOn: $libraryStore.autoCleanAfterPhotosSave)
+                        .tint(Theme.accent)
                     Toggle("回到 App 时自动检测剪贴板链接", isOn: $libraryStore.autoReadClipboard)
                         .tint(Theme.accent)
                 }
@@ -41,15 +43,15 @@ struct SettingsView: View {
                 // 存储空间
                 Section("本地存储") {
                     HStack {
-                        Text("媒体库占用空间")
+                        Text("App 内部实际占用")
                         Spacer()
-                        Text(ByteCountFormatter.string(fromByteCount: libraryStore.totalStorageBytes, countStyle: .file))
-                            .foregroundStyle(Theme.inkMute)
+                        Text(libraryStore.formattedDiskUsage)
+                            .foregroundStyle(libraryStore.diskUsageBytes == 0 ? Theme.brandGreen : Theme.inkMute)
                     }
                     Button(role: .destructive) {
                         confirmClearStorage = true
                     } label: {
-                        Label("清空 App 媒体库缓存（不影响系统相册）", systemImage: "trash")
+                        Label("彻底清空 App 缓存与历史（不影响系统相册）", systemImage: "trash")
                     }
                 }
 
@@ -72,6 +74,9 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(Theme.paper)
             .navigationTitle("账号与关于")
+            .onAppear {
+                libraryStore.recalculateDiskUsage()
+            }
             .sheet(item: $loginPlatform) { platform in
                 WebLoginSheet(platform: platform) {
                     statusBanner = "\(platform.displayName)登录状态已保存到本机钥匙串"

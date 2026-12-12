@@ -34,6 +34,7 @@ struct LibraryView: View {
     @State private var activeToolTarget: ToolTargetItem?
     @State private var toastText: String?
     @State private var filterKind: MediaKind? = nil
+    @State private var confirmClearAll = false
 
     private var filteredRecords: [SavedMediaRecord] {
         guard let kind = filterKind else { return libraryStore.records }
@@ -75,7 +76,7 @@ struct LibraryView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
 
-                    // 分类过滤
+                    // 分类过滤 + 实时空间透明度
                     HStack(spacing: 8) {
                         filterPill(title: "全部 (\(libraryStore.records.count))", kind: nil)
                         filterPill(title: "视频", kind: .video)
@@ -85,18 +86,43 @@ struct LibraryView: View {
                     }
                     .padding(.horizontal, 16)
 
+                    // 沙盒存储透明度栏（随时一键清零，绝不暗中占空间）
+                    HStack(spacing: 8) {
+                        Image(systemName: libraryStore.diskUsageBytes == 0 ? "checkmark.shield.fill" : "internaldrive")
+                            .font(.caption)
+                            .foregroundStyle(libraryStore.diskUsageBytes == 0 ? Theme.brandGreen : Theme.inkMute)
+                        Text("App 内部已用：\(libraryStore.formattedDiskUsage)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.inkMute)
+                        Spacer()
+                        if libraryStore.diskUsageBytes > 0 || !libraryStore.records.isEmpty {
+                            Button("彻底清零") {
+                                confirmClearAll = true
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                        } else {
+                            Text("0 冗余缓存")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.brandGreen)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+
                     if filteredRecords.isEmpty {
                         Spacer()
                         VStack(spacing: 10) {
-                            Image(systemName: "tray")
+                            Image(systemName: "checkmark.seal.fill")
                                 .font(.system(size: 38))
-                                .foregroundStyle(Theme.inkMute.opacity(0.5))
-                            Text("本地媒体库还是空的")
+                                .foregroundStyle(Theme.brandGreen.opacity(0.75))
+                            Text("App 内部干干净净（\(libraryStore.formattedDiskUsage)）")
                                 .font(.headline)
                                 .foregroundStyle(Theme.ink)
-                            Text("解析下载后的视频、图集与音频都会整齐收纳在这里")
+                            Text("视频和原图存入系统相册后已自动清除沙盒副本，绝不双倍占内存；\n纯音频或未存相册的文件才会收纳在这里。")
                                 .font(.caption)
                                 .foregroundStyle(Theme.inkMute)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 28)
                         }
                         Spacer()
                     } else {
@@ -146,6 +172,18 @@ struct LibraryView: View {
             }
             .sheet(item: $activeToolTarget) { target in
                 MediaToolSheet(title: target.title, sourceURL: target.fileURL)
+            }
+            .onAppear {
+                libraryStore.recalculateDiskUsage()
+            }
+            .confirmationDialog("彻底清空 App 内部缓存与记录？", isPresented: $confirmClearAll, titleVisibility: .visible) {
+                Button("全部彻底清零", role: .destructive) {
+                    libraryStore.clearAllFiles()
+                    showToast("已彻底清空，App 内部占用 0 KB")
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("会彻底删除 App 内部保存的所有副本、临时文件与历史记录，绝不影响你 iPhone 系统相册里的视频和图片。")
             }
         }
     }
@@ -214,7 +252,12 @@ struct LibraryView: View {
                         Task {
                             do {
                                 try await libraryStore.saveToPhotos(fileURL: fileURL, kind: record.kind)
-                                showToast("已写入系统相册")
+                                if libraryStore.autoCleanAfterPhotosSave {
+                                    libraryStore.deleteRecord(record)
+                                    showToast("已存入系统相册并自动释放 App 副本")
+                                } else {
+                                    showToast("已写入系统相册")
+                                }
                             } catch {
                                 showToast(error.localizedDescription)
                             }
