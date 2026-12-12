@@ -1,0 +1,46 @@
+name: MiaoXi
+options:
+  bundleIdPrefix: com.miaoxi
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.9"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+targets:
+  MiaoXi:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: MiaoXi
+        excludes:
+          - "Info.plist"
+    settings:
+      base:
+        INFOPLIST_FILE: MiaoXi/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.miaoxi.app
+        PRODUCT_NAME: MiaoXi
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+schemes:
+  MiaoXi:
+    build:
+      targets:
+        MiaoXi: all
+    archive:
+      config: Release
